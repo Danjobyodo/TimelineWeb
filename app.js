@@ -1,6 +1,6 @@
 /* Timeline Trace — app.js
  * Plain ES-Module JS (no build step).
- * Privacy: JSON is parsed locally. Only map tiles hit the network.
+ * Privacy: JSON / CSV files are parsed locally. Only map tiles hit the network.
  */
 
 const $ = (id) => /** @type {HTMLElement} */ (document.getElementById(id));
@@ -27,7 +27,7 @@ const state = {
   /** @type {Date[]} */ sortedDays: [],
   /** @type {Set<number>} */ dayKeySet: new Set(),
   /** @type {Date|null} */ selectedDay: null,
-  /** @type {"timelineObjects"|"semanticSegments"|"recordsLocations"|"unknown"} */
+  /** @type {"timelineObjects"|"semanticSegments"|"recordsLocations"|"csv"|"mixed"|"unknown"} */
   detectedFormat: "unknown",
   /** @type {any} */ map: null,
   /** @type {any[]} */ mapLayers: [],
@@ -258,6 +258,89 @@ function parseRecordsLocations(locs) {
   return items;
 }
 
+/* ─── CSV (自作ショートカットの位置記録) ───
+ * 1行 = 「緯度,経度,日時」。例: 35.681236,139.767125,2026/12/31 22:47:36
+ * 時差の指定がない日時は、閲覧している端末のタイムゾーンとして扱う。
+ */
+
+/** @typedef {{lat:number,lng:number,time:Date}} CsvPoint */
+
+function parseCsvDate(s) {
+  const m = s.match(/^(\d{4})[\/-](\d{1,2})[\/-](\d{1,2})[T\s]+(\d{1,2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?\s*(Z|[+-]\d{2}:?\d{2})?$/i);
+  if (!m) return null;
+  const [y, mo, d, h, mi, sec] = [m[1], m[2], m[3], m[4], m[5], m[6] || 0].map(Number);
+  if (h > 23 || mi > 59 || sec > 59) return null;
+  // 2/31 のような存在しない日付は繰り上がるので弾く
+  const utc = new Date(Date.UTC(y, mo - 1, d, h, mi, sec));
+  if (utc.getUTCMonth() !== mo - 1 || utc.getUTCDate() !== d) return null;
+  if (!m[7]) return new Date(y, mo - 1, d, h, mi, sec);
+  if (m[7].toUpperCase() === "Z") return utc;
+  const sign = m[7][0] === "-" ? -1 : 1;
+  const digits = m[7].slice(1).replace(":", "");
+  const offsetMin = sign * (Number(digits.slice(0, 2)) * 60 + Number(digits.slice(2)));
+  return new Date(utc.getTime() - offsetMin * 60000);
+}
+
+/** @returns {{ points: CsvPoint[], skipped: number }} skipped = 読み取れなかった行数（空行は除く） */
+function parseCsvPoints(text) {
+  /** @type {CsvPoint[]} */ const points = [];
+  let skipped = 0;
+  for (const line of text.replace(/^\uFEFF/, "").split(/\r\n|\r|\n/)) {
+    if (!line.trim()) continue;
+    const cols = line.split(",").map(c => c.trim().replace(/^"(.*)"$/, "$1").trim());
+    const lat = cols[0] ? Number(cols[0]) : NaN;
+    const lng = cols[1] ? Number(cols[1]) : NaN;
+    const time = parseCsvDate(cols[2] || "");
+    if (!time || !(Math.abs(lat) <= 90) || !(Math.abs(lng) <= 180)) { skipped++; continue; }
+    points.push({ lat, lng, time });
+  }
+  return { points, skipped };
+}
+
+function distanceMetersBetween(a, b) {
+  const rad = Math.PI / 180;
+  const h = Math.sin((b.lat - a.lat) * rad / 2) ** 2
+    + Math.cos(a.lat * rad) * Math.cos(b.lat * rad) * Math.sin((b.lng - a.lng) * rad / 2) ** 2;
+  return 2 * 6371000 * Math.asin(Math.min(1, Math.sqrt(h)));
+}
+
+/** 同じ日の連続する2地点を、それぞれ1件の「移動」にする（日をまたぐ区間は結ばない）。
+ * @param {CsvPoint[]} points @returns {Item[]} */
+function csvPointsToItems(points) {
+  const seen = new Set();
+  /** @type {Map<number, CsvPoint[]>} */ const byDay = new Map();
+  for (const p of [...points].sort((a, b) => a.time.getTime() - b.time.getTime())) {
+    // 同じファイルを重ねて選んだ場合などの完全な重複を除く
+    const id = `${p.time.getTime()},${p.lat},${p.lng}`;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const k = dayKey(p.time);
+    if (!byDay.has(k)) byDay.set(k, []);
+    byDay.get(k).push(p);
+  }
+
+  /** @type {Item[]} */ const items = [];
+  for (const day of byDay.values()) {
+    if (day.length === 1) {
+      const { lat, lng, time } = day[0];
+      items.push({ kind: "rawpoint", start: time, end: null, title: "記録地点",
+        subtitle: "この日の記録は1件のみ", emoji: "•",
+        point: { lat, lng }, path: [], distanceMeters: null, activityType: null });
+      continue;
+    }
+    for (let i = 1; i < day.length; i++) {
+      const a = day[i - 1], b = day[i];
+      const dist = distanceMetersBetween(a, b);
+      items.push({ kind: "activity", start: a.time, end: b.time, title: "移動",
+        subtitle: dist >= 1000 ? `${(dist / 1000).toFixed(1)} km` : `${Math.round(dist)} m`,
+        emoji: activityEmoji(null), point: null,
+        path: [{ lat: a.lat, lng: a.lng }, { lat: b.lat, lng: b.lng }],
+        distanceMeters: dist, activityType: null });
+    }
+  }
+  return items;
+}
+
 /* ─── State helpers ─── */
 function rebuildDays() {
   state.dayKeySet.clear();
@@ -301,7 +384,7 @@ function itemsForSelectedDay() {
 function renderHeader() {
   if (!state.selectedDay) {
     $("dayTitle").textContent = "データなし";
-    $("daySub").textContent   = "JSONを選んでください";
+    $("daySub").textContent   = "ファイルを選んでください";
     $("dayPill").textContent  = "—";
     $("statDay").textContent  = "—";
     return;
@@ -316,7 +399,7 @@ function renderCalendar() {
   const root = $("calendar");
   root.innerHTML = "";
   if (!state.monthAnchor || !state.sortedDays.length) {
-    root.innerHTML = `<div style="padding:8px 0;color:var(--muted);font-size:12px;">JSONを読み込むとカレンダーが表示されます。</div>`;
+    root.innerHTML = `<div style="padding:8px 0;color:var(--muted);font-size:12px;">ファイルを読み込むとカレンダーが表示されます。</div>`;
     return;
   }
 
@@ -393,7 +476,7 @@ function renderList() {
 
   if (!state.selectedDay || items.length === 0) {
     list.innerHTML = `<div class="tl-empty">${
-      !state.selectedDay ? "JSONを選んでください。" : "この日はデータがありません。"
+      !state.selectedDay ? "ファイルを選んでください。" : "この日はデータがありません。"
     }</div>`;
     return;
   }
@@ -432,23 +515,142 @@ function renderList() {
 }
 
 /* ─── Map ─── */
+const MAP_THEME_KEY = "timeline-trace-map-theme";
+const VECTOR_STYLES = {
+  dark:  "https://tiles.openfreemap.org/styles/fiord",
+  light: "https://tiles.openfreemap.org/styles/liberty",
+};
+const VECTOR_ATTRIBUTION =
+  '<a href="https://openfreemap.org">OpenFreeMap</a> &copy; <a href="https://www.openmaptiles.org/">OpenMapTiles</a> ' +
+  'Data from <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>';
+
+const basemap = {
+  /** @type {"dark"|"light"} */ theme: "dark",
+  /** @type {any} */ layer: null,
+  /** @type {"vector"|"raster"|null} */ kind: null,
+  requestId: 0,
+};
+
+function loadMapTheme() {
+  try { return localStorage.getItem(MAP_THEME_KEY) === "light" ? "light" : "dark"; }
+  catch { return "dark"; }
+}
+function saveMapTheme(theme) {
+  try { localStorage.setItem(MAP_THEME_KEY, theme); } catch { /**/ }
+}
+
+function setBasemapLayer(layer, kind) {
+  if (basemap.layer) { try { state.map.removeLayer(basemap.layer); } catch { /**/ } }
+  basemap.layer = layer;
+  basemap.kind = kind;
+  layer.addTo(state.map);
+}
+
+/** 地名ラベルを日本語優先にする（道路番号など、名前以外のラベルは変えない） */
+function preferJapaneseLabels(style) {
+  for (const layer of style.layers || []) {
+    const field = layer.layout?.["text-field"];
+    if (field && JSON.stringify(field).includes("name")) {
+      layer.layout["text-field"] = ["coalesce", ["get", "name:ja"], ["get", "name"]];
+    }
+  }
+  return style;
+}
+
+function supportsVectorMap() {
+  if (!window.maplibregl || !window.L.maplibreGL) return false;
+  const canvas = document.createElement("canvas");
+  return !!(canvas.getContext("webgl2") || canvas.getContext("webgl"));
+}
+
+async function fetchVectorStyle(theme) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 8000);
+  try {
+    const res = await fetch(VECTOR_STYLES[theme], { signal: ctrl.signal });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return preferJapaneseLabels(await res.json());
+  } finally { clearTimeout(timer); }
+}
+
+/** ベクター地図が使えないときの代替: OpenStreetMap標準タイル（ダークはCSSで反転） */
+function useRasterBasemap() {
+  setBasemapLayer(window.L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+    maxZoom: 19,
+    className: basemap.theme === "dark" ? "osm-raster-dark" : "",
+    attribution:
+      '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+  }), "raster");
+}
+
+async function applyBasemap() {
+  const requestId = ++basemap.requestId;
+  const isCurrent = () => requestId === basemap.requestId;
+  $("map").classList.toggle("map-light", basemap.theme === "light");
+  try {
+    if (!supportsVectorMap()) throw new Error("MapLibre / WebGL is not available");
+    const style = await fetchVectorStyle(basemap.theme);
+    if (!isCurrent()) return;
+    const layer = window.L.maplibreGL({
+      style,
+      attributionControl: { customAttribution: VECTOR_ATTRIBUTION },
+      localIdeographFontFamily: '"Hiragino Sans", "Noto Sans JP", "Yu Gothic", Meiryo, sans-serif',
+    });
+    setBasemapLayer(layer, "vector");
+    layer.getMaplibreMap().on("error", (e) => {
+      console.warn("Vector map error:", e.error);
+      // 個別タイルの失敗は無視し、地図データ自体を取得できないときだけ切り替える
+      if (e.sourceId && !e.tile && isCurrent() && basemap.kind === "vector") useRasterBasemap();
+    });
+  } catch (e) {
+    if (!isCurrent()) return;
+    console.warn("Vector map unavailable, using raster tiles:", e);
+    useRasterBasemap();
+  }
+}
+
+function createThemeControl() {
+  const ICONS = {
+    dark:  '<path d="M16 11.5A6.5 6.5 0 0 1 8.5 4a6.5 6.5 0 1 0 7.5 7.5z"/>',
+    light: '<circle cx="10" cy="10" r="3.2"/><path d="M10 2.5v2M10 15.5v2M2.5 10h2M15.5 10h2M4.7 4.7l1.4 1.4M13.9 13.9l1.4 1.4M4.7 15.3l1.4-1.4M13.9 6.1l1.4-1.4"/>',
+  };
+  const control = window.L.control({ position: "topright" });
+  control.onAdd = () => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "map-theme-btn";
+    const update = () => {
+      const next = basemap.theme === "dark" ? "light" : "dark"; // 押すと切り替わる先を表示
+      const label = next === "light" ? "地図をライト表示にする" : "地図をダーク表示にする";
+      btn.title = label;
+      btn.setAttribute("aria-label", label);
+      btn.innerHTML = `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${ICONS[next]}</svg>`;
+    };
+    update();
+    window.L.DomEvent.disableClickPropagation(btn);
+    btn.addEventListener("click", () => {
+      basemap.theme = basemap.theme === "dark" ? "light" : "dark";
+      saveMapTheme(basemap.theme);
+      update();
+      applyBasemap();
+    });
+    return btn;
+  };
+  return control;
+}
+
 function ensureMap() {
   if (state.map) return;
   if (!window.L) { setTimeout(ensureMap, 30); return; }
 
-  state.map = window.L.map("map", { zoomControl: true });
+  state.map = window.L.map("map", { zoomControl: true, maxZoom: 19 });
   state.map.setView([35.681236, 139.767125], 11);
 
-  // OpenStreetMap Standard Tile (styled dark via CSS) — no API key needed
-  window.L.tileLayer(
-    "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
-    {
-      maxZoom: 19,
-      attribution:
-        '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
-    }
-  ).addTo(state.map);
-
+  basemap.theme = loadMapTheme();
+  createThemeControl().addTo(state.map);
+  applyBasemap();
+  // オフラインで起動した場合、通信が戻ったらベクター地図を取得し直す
+  window.addEventListener("online", () => { if (basemap.kind !== "vector") applyBasemap(); });
 
   state.map.on("click", () => hideToast());
 }
@@ -579,29 +781,67 @@ async function readFileAsText(file) {
   });
 }
 
-async function onFileSelected(file) {
-  if (!file) return;
-  showToast("読み込み中…", file.name);
-  const text = await readFileAsText(file).catch(e => { showToast("Read error", String(e)); return null; });
-  if (!text) return;
-  let json;
-  try { json = JSON.parse(text); }
-  catch (e) { showToast("JSON parse error", String(e)); return; }
+function isCsvFile(file) {
+  return /\.csv$/i.test(file.name) || file.type === "text/csv";
+}
 
-  const parsed = parseAnyGoogleTimeline(json);
-  state.items  = parsed.items.filter(it => it.start && !isNaN(it.start.getTime()))
+/** 選択したファイルをまとめて読み込む（前回読み込んだデータは置き換える）
+ * @param {File[]} files */
+async function onFilesSelected(files) {
+  if (!files.length) return;
+  showToast("読み込み中…", files.length === 1 ? files[0].name : `${files.length} 個のファイル`);
+
+  /** @type {Item[]} */ const items = [];
+  /** @type {CsvPoint[]} */ const csvPoints = [];
+  /** @type {Set<string>} */ const formats = new Set();
+  /** @type {{ title: string, detail: string }[]} */ const errors = [];
+  let skippedRows = 0;
+
+  for (const file of files) {
+    let text;
+    try { text = await readFileAsText(file); }
+    catch (e) { errors.push({ title: "Read error", detail: String(e) }); continue; }
+    if (!text) { errors.push({ title: "ファイルが空です", detail: file.name }); continue; }
+
+    if (isCsvFile(file)) {
+      const { points, skipped } = parseCsvPoints(text);
+      for (const p of points) csvPoints.push(p);
+      skippedRows += skipped;
+      formats.add("csv");
+      continue;
+    }
+    let json;
+    try { json = JSON.parse(text); }
+    catch (e) { errors.push({ title: "JSON parse error", detail: String(e) }); continue; }
+    const parsed = parseAnyGoogleTimeline(json);
+    for (const it of parsed.items) items.push(it);
+    formats.add(parsed.detectedFormat);
+  }
+
+  // 1つも読めなかったときは、表示中のデータを残す
+  if (!formats.size) { showToast(errors[0].title, errors[0].detail); return; }
+
+  for (const it of csvPointsToItems(csvPoints)) items.push(it);
+  state.items = items.filter(it => it.start && !isNaN(it.start.getTime()))
     .sort((a, b) => a.start.getTime() - b.start.getTime());
-  state.detectedFormat = parsed.detectedFormat;
+  state.detectedFormat = formats.size === 1 ? [...formats][0] : "mixed";
 
   rebuildDays();
   updateFormatPill();
 
+  const notes = [];
+  if (skippedRows) notes.push(`CSVの ${skippedRows} 行は読み取れず除外`);
+  if (errors.length) notes.push(`${errors.length} 個のファイルは読み込めませんでした`);
+
   if (!state.items.length) {
-    showToast("データが見つかりません", "timelineObjects / semanticSegments / locations[] を確認してください");
+    showToast("データが見つかりません", state.detectedFormat === "csv"
+      ? "CSVの各行が「緯度,経度,日時」になっているか確認してください"
+      : "timelineObjects / semanticSegments / locations[] を確認してください");
     renderAll();
     return;
   }
-  showToast(`${state.items.length} 件を読み込みました`, `${state.sortedDays.length} 日分 · ${parsed.detectedFormat}`);
+  showToast(`${state.items.length} 件を読み込みました`,
+    [`${state.sortedDays.length} 日分`, state.detectedFormat, ...notes].join(" · "));
   renderAll();
 }
 
@@ -610,6 +850,8 @@ function updateFormatPill() {
     timelineObjects:  "timelineObjects",
     semanticSegments: "semanticSegments",
     recordsLocations: "Records.json",
+    csv:              "CSV",
+    mixed:            "複数の形式",
     unknown:          "不明なフォーマット",
   };
   $("formatPill").textContent = labels[state.detectedFormat] || "不明";
@@ -634,8 +876,9 @@ async function setupPWA() {
 function setupUI() {
   const fi = /** @type {HTMLInputElement} */ ($("fileInput"));
   fi.addEventListener("change", async () => {
-    const f = fi.files?.[0];
-    if (f) await onFileSelected(f);
+    const files = Array.from(fi.files || []);
+    fi.value = ""; // CSVを手直しして同じファイルを選び直しても、もう一度読み込めるようにする
+    await onFilesSelected(files);
   });
   $("prevBtn").addEventListener("click", goPrev);
   $("nextBtn").addEventListener("click", goNext);

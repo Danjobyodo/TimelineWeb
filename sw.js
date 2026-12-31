@@ -1,8 +1,8 @@
 /* Timeline Trace — Service Worker
- * Caches app shell only. User JSON never passes through fetch().
+ * Caches app shell only. User files never pass through fetch().
  */
 
-const PRECACHE = "timeline-trace-local-v4";
+const PRECACHE = "timeline-trace-local-v5";
 
 const APP_SHELL = [
   "./",
@@ -15,6 +15,11 @@ const APP_SHELL = [
   "./apple-touch-icon.png",
   "./favicon-32.png",
   "./favicon-16.png",
+  "./vendor/leaflet/leaflet.css",
+  "./vendor/leaflet/leaflet.js",
+  "./vendor/maplibre-gl/maplibre-gl.css",
+  "./vendor/maplibre-gl/maplibre-gl.js",
+  "./vendor/maplibre-gl-leaflet/leaflet-maplibre-gl.js",
 ];
 
 function cacheName() {
@@ -25,7 +30,8 @@ self.addEventListener("install", (event) => {
   event.waitUntil(
     (async () => {
       const cache = await caches.open(cacheName());
-      await cache.addAll(APP_SHELL);
+      // ブラウザのHTTPキャッシュに残った旧版を取り込まないよう、必ず取得し直す
+      await cache.addAll(APP_SHELL.map((u) => new Request(u, { cache: "reload" })));
       self.skipWaiting();
     })()
   );

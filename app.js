@@ -6,7 +6,7 @@
 const $ = (id) => /** @type {HTMLElement} */ (document.getElementById(id));
 
 /** @typedef {{lat:number,lng:number}} LatLng */
-/** @typedef {"activity"|"visit"|"rawpoint"} ItemKind */
+/** @typedef {"activity"|"visit"|"rawpoint"|"csvpoint"} ItemKind */
 
 /**
  * @typedef {Object} Item
@@ -20,6 +20,7 @@ const $ = (id) => /** @type {HTMLElement} */ (document.getElementById(id));
  * @property {LatLng[]} path
  * @property {number|null} distanceMeters
  * @property {string|null} activityType
+ * @property {LatLng|null} [prevPoint] csvpointのみ: 同じ日の1つ前の記録地点（その日の最初はnull）
  */
 
 const state = {
@@ -114,6 +115,7 @@ function activityEmoji(activityType) {
  */
 function activityStyle(kind, activityType) {
   if (kind === "visit") return { dot: "#22d3ee", badge: "訪問", badgeBg: "rgba(34,211,238,.15)", badgeColor: "#67e8f9" };
+  if (kind === "csvpoint") return { dot: "#818cf8", badge: "", badgeBg: "", badgeColor: "" };
   if (kind === "rawpoint") return { dot: "#94a3b8", badge: "GPS", badgeBg: "rgba(148,163,184,.12)", badgeColor: "#cbd5e1" };
   const t = (activityType || "").toUpperCase();
   if (t.includes("WALK") || t.includes("RUN"))
@@ -304,39 +306,30 @@ function distanceMetersBetween(a, b) {
   return 2 * 6371000 * Math.asin(Math.min(1, Math.sqrt(h)));
 }
 
-/** 同じ日の連続する2地点を、それぞれ1件の「移動」にする（日をまたぐ区間は結ばない）。
+function formatDistance(m) {
+  return m >= 1000 ? `${(m / 1000).toFixed(1)} km` : `${Math.round(m)} m`;
+}
+
+/** 1行（ボタンを押した時点）を1件の「地点」にする。CSVから分かるのは各時刻の位置だけなので、
+ * 間の移動は項目にせず、1つ前の地点との直線距離だけを持たせる（日をまたぐ地点はつながない）。
  * @param {CsvPoint[]} points @returns {Item[]} */
 function csvPointsToItems(points) {
   const seen = new Set();
-  /** @type {Map<number, CsvPoint[]>} */ const byDay = new Map();
+  /** @type {Item[]} */ const items = [];
+  let prev = null, number = 0;
   for (const p of [...points].sort((a, b) => a.time.getTime() - b.time.getTime())) {
     // 同じファイルを重ねて選んだ場合などの完全な重複を除く
     const id = `${p.time.getTime()},${p.lat},${p.lng}`;
     if (seen.has(id)) continue;
     seen.add(id);
-    const k = dayKey(p.time);
-    if (!byDay.has(k)) byDay.set(k, []);
-    byDay.get(k).push(p);
-  }
-
-  /** @type {Item[]} */ const items = [];
-  for (const day of byDay.values()) {
-    if (day.length === 1) {
-      const { lat, lng, time } = day[0];
-      items.push({ kind: "rawpoint", start: time, end: null, title: "記録地点",
-        subtitle: "この日の記録は1件のみ", emoji: "•",
-        point: { lat, lng }, path: [], distanceMeters: null, activityType: null });
-      continue;
-    }
-    for (let i = 1; i < day.length; i++) {
-      const a = day[i - 1], b = day[i];
-      const dist = distanceMetersBetween(a, b);
-      items.push({ kind: "activity", start: a.time, end: b.time, title: "移動",
-        subtitle: dist >= 1000 ? `${(dist / 1000).toFixed(1)} km` : `${Math.round(dist)} m`,
-        emoji: activityEmoji(null), point: null,
-        path: [{ lat: a.lat, lng: a.lng }, { lat: b.lat, lng: b.lng }],
-        distanceMeters: dist, activityType: null });
-    }
+    if (prev && dayKey(prev.time) !== dayKey(p.time)) { prev = null; number = 0; }
+    number++;
+    items.push({ kind: "csvpoint", start: p.time, end: null, title: `地点 ${number}`,
+      subtitle: `${p.lat.toFixed(5)}, ${p.lng.toFixed(5)}`, emoji: "📍",
+      point: { lat: p.lat, lng: p.lng }, path: [],
+      prevPoint: prev ? { lat: prev.lat, lng: prev.lng } : null,
+      distanceMeters: prev ? distanceMetersBetween(prev, p) : null, activityType: null });
+    prev = p;
   }
   return items;
 }
@@ -469,6 +462,32 @@ function escapeHtml(s) {
 }
 function escapeAttr(s) { return escapeHtml(s).replaceAll("\n", " "); }
 
+/** CSVの地点1件分の行 */
+function createPointRow(it) {
+  const row = document.createElement("div");
+  row.className = "tl-item tl-point";
+  row.innerHTML = `
+    <div class="tl-point-time">${escapeHtml(formatTimeJP(it.start))}</div>
+    <div class="tl-card">
+      <span class="tl-point-pin">${escapeHtml(it.emoji)}</span>
+      <div>
+        <div class="tl-name">${escapeHtml(it.title)}</div>
+        <div class="tl-sub">${escapeHtml(it.subtitle)}</div>
+      </div>
+    </div>`;
+  row.addEventListener("click", () => focusItemOnMap(it));
+  return row;
+}
+
+/** 地点と地点をつなぐ線と、その直線距離 */
+function createPointLink(it) {
+  const link = document.createElement("div");
+  link.className = "tl-link";
+  link.title = "1つ前の地点からの直線距離";
+  link.innerHTML = `<span>${escapeHtml(formatDistance(it.distanceMeters))}</span>`;
+  return link;
+}
+
 function renderList() {
   const list = $("list");
   const items = itemsForSelectedDay();
@@ -483,9 +502,16 @@ function renderList() {
 
   const container = document.createElement("div");
   container.className = "tl-items";
+  if (items.every(it => it.kind === "csvpoint")) container.classList.add("points-only");
 
   for (let idx = 0; idx < items.length; idx++) {
     const it = items[idx];
+    if (it.kind === "csvpoint") {
+      // JSONと混在する日は、間に別の項目が入ることがあるので、直前も地点のときだけつなぐ
+      if (it.prevPoint && items[idx - 1]?.kind === "csvpoint") container.appendChild(createPointLink(it));
+      container.appendChild(createPointRow(it));
+      continue;
+    }
     const style = activityStyle(it.kind, it.activityType);
     const t0 = formatTimeJP(it.start);
     const t1 = it.end ? formatTimeJP(it.end) : "";
@@ -720,6 +746,22 @@ function renderMap() {
       state.mapLayers.push(marker);
       coords.push(it.point);
 
+    } else if (it.kind === "csvpoint" && it.point) {
+      // 実際の経路ではなく順番を示すだけの線なので、細い破線にする
+      if (it.prevPoint) {
+        const link = window.L.polyline(
+          [[it.prevPoint.lat, it.prevPoint.lng], [it.point.lat, it.point.lng]],
+          { weight: 2, opacity: 0.75, color: style.dot, dashArray: "4 6", interactive: false });
+        link.addTo(state.map);
+        state.mapLayers.push(link);
+      }
+      const dot = window.L.circleMarker([it.point.lat, it.point.lng],
+        { radius: 7, color: "#fff", fillColor: style.dot, fillOpacity: 1, weight: 2, opacity: 1 });
+      dot.bindTooltip(`${formatTimeJP(it.start)} ${it.title}`, { direction: "top", opacity: 0.9 });
+      dot.addTo(state.map);
+      state.mapLayers.push(dot);
+      coords.push(it.point);
+
     } else if (it.kind === "rawpoint" && it.point) {
       const circ = window.L.circleMarker([it.point.lat, it.point.lng],
         { radius: 2, color: "#94a3b8", fillColor: "#94a3b8", fillOpacity: 0.6, weight: 0 });
@@ -727,6 +769,11 @@ function renderMap() {
       state.mapLayers.push(circ);
       coords.push(it.point);
     }
+  }
+
+  // 点が線に隠れないよう、地点の丸を手前に出す
+  for (const layer of state.mapLayers) {
+    if (layer.options.dashArray) layer.bringToBack();
   }
 
   if (coords.length) {
@@ -746,6 +793,9 @@ function focusItemOnMap(it) {
     const bounds = window.L.latLngBounds(it.path.map(p => [p.lat, p.lng]));
     state.map.fitBounds(bounds.pad(0.2), { animate: true });
     showToast(it.title, it.subtitle);
+  } else if (it.kind === "csvpoint" && it.point) {
+    state.map.setView([it.point.lat, it.point.lng], Math.max(state.map.getZoom(), 16), { animate: true });
+    showToast(`${formatTimeJP(it.start)} ${it.title}`, it.subtitle);
   } else if (it.kind === "rawpoint" && it.point) {
     state.map.setView([it.point.lat, it.point.lng], Math.max(state.map.getZoom(), 16), { animate: true });
     showToast(it.title, it.subtitle);

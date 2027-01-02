@@ -2,7 +2,7 @@
  * Caches app shell only. User files never pass through fetch().
  */
 
-const PRECACHE = "timeline-trace-local-v5";
+const PRECACHE = "timeline-trace-local-v5.1";
 
 const APP_SHELL = [
   "./",
